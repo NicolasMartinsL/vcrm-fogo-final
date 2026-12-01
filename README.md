@@ -36,7 +36,11 @@ Depois:
 - `demo\COMPLETO_ensaiar_sem_telegram.cmd` roda a demonstração sem enviar mensagens.
 - `demo\COMPLETO_gravar_com_telegram.cmd` roda a demonstração com alertas.
 
+## Video demonstração
+https://youtu.be/-KbpfUkMM0c
+
 ## Créditos
+
 
 Vídeo de fumaça: Huangdan2060, "Smoke from a warehouse fire in Changsha, Hunan,
 China", CC BY 3.0, Wikimedia Commons.
