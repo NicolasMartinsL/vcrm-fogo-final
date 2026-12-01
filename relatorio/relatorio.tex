@@ -1,0 +1,663 @@
+\documentclass[12pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[brazilian]{babel}
+\usepackage[a4paper,left=3cm,right=2cm,top=3cm,bottom=2cm]{geometry}
+\usepackage{lmodern}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{colortbl}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figuras/}}
+\captionsetup{font=small,labelfont=bf}
+\setlist{nosep}
+\definecolor{indom}{RGB}{226,239,218}
+
+\newcommand{\para}{\ensuremath{\rightarrow}}
+\newcommand{\cod}[1]{\texttt{\detokenize{#1}}}
+
+\begin{document}
+
+% ---------------------------------------------------------------- capa
+\begin{titlepage}
+\centering
+{\large Pontifícia Universidade Católica de Minas Gerais\par}
+{\large Campus Poços de Caldas\par}
+\vspace{4cm}
+{\LARGE\bfseries Detecção de Fogo e Fumaça em Tempo Real com YOLOv8\par}
+\vspace{0.6cm}
+{\Large Aplicativo de monitoramento e avaliação de generalização entre datasets\par}
+\vspace{3cm}
+{\large Trabalho final de Visão Computacional\par}
+\vspace{2.5cm}
+\begin{flushright}
+\begin{minipage}{0.6\textwidth}
+\textbf{Aluno:} Nicolas Martins Lorena\\
+\textbf{Professor:} Will Ricardo dos Santos Machado
+\end{minipage}
+\end{flushright}
+\vfill
+{\large Poços de Caldas\\ Novembro de 2026\par}
+\end{titlepage}
+
+\begin{abstract}
+\noindent Este trabalho apresenta um sistema de monitoramento que detecta fogo e
+fumaça em vídeo com a rede YOLOv8, filtra as detecções por confiança, área e
+persistência entre quadros e gera alertas com registro local e envio por
+Telegram, empacotado em Docker. Em paralelo, foi conduzido um experimento de
+generalização: o mesmo modelo (YOLOv8s) foi treinado separadamente em três
+datasets públicos e cada modelo foi avaliado no conjunto de teste dos três,
+totalizando nove cenários. Dentro do próprio domínio os modelos atingem mAP@50
+entre 0{,}78 e 0{,}88; fora dele o melhor resultado é 0{,}31. O modelo treinado no
+D-Fire, o maior e mais variado dos três datasets, foi o que melhor generalizou
+(mAP@50 médio de 0{,}30 nos outros dois) e por isso foi o adotado no aplicativo.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ---------------------------------------------------------------- 1
+\section{Introdução}
+
+Incêndios se propagam em poucos minutos, e a detecção precoce é o fator que mais
+reduz danos. Sensores de fumaça convencionais dependem de a fumaça chegar até
+eles; câmeras, por outro lado, já estão instaladas em muitos ambientes e
+permitem identificar chamas e fumaça à distância.
+
+A proposta deste trabalho tem duas partes:
+
+\begin{enumerate}
+\item \textbf{Aplicativo}: câmera (USB ou IP) \para{} detector YOLOv8 \para{}
+filtros de pós-processamento \para{} gerenciador de alertas (foto, intervalo
+mínimo entre alertas, Telegram e registro local), executável em Docker com
+Python 3.10 ou superior.
+\item \textbf{Experimento}: treinar o detector em cada um de três datasets e
+testá-lo em todos, comparando o desempenho no próprio domínio com a
+generalização para domínios diferentes, por meio de Precision, Recall, mAP@50,
+mAP@50-95, matriz de confusão e tempo de inferência.
+\end{enumerate}
+
+% ---------------------------------------------------------------- 2
+\section{Datasets}
+
+\subsection{Conjuntos utilizados}
+
+\begin{description}
+\item[A -- fire-wrpgm] Conjunto do Roboflow Universe (versão 8, licença CC BY 4.0),
+obtido do repositório de referência do projeto \cite{abonia}. Tem 979 imagens,
+em grande parte quadros de câmeras de segurança e vídeos de incêndio.
+\item[B -- D-Fire] Conjunto de 21\,527 imagens de fogo e fumaça em cenas
+externas e internas, com muitas imagens sem nenhum objeto \cite{dfire}. Foi
+baixado do repositório oficial.
+\item[C -- Indoor Fire Smoke] Conjunto de 5\,000 imagens de fogo e fumaça em
+ambientes internos, publicado no Zenodo sob licença CC BY 4.0 \cite{indoor}.
+\end{description}
+
+\subsection{Substituição do dataset C}
+
+A proposta previa o dataset do IFS-DETR \cite{ifsdetr} como conjunto C. Os três
+links de download divulgados pelos autores (imagens, rótulos e XML) estão
+expirados, os pedidos de novo link abertos no repositório não foram respondidos
+e não foi encontrado nenhum espelho. O Indoor Fire Smoke foi escolhido como
+substituto por manter o papel que o IFS-DETR teria no experimento: um domínio de
+\emph{ambientes internos}, diferente dos outros dois, com as mesmas duas classes
+e licença aberta.
+
+\subsection{Preparação}
+
+Os três conjuntos foram convertidos para um esquema único de classes
+(\cod{0 = fire}, \cod{1 = smoke}) pelo script
+\cod{experiments/prepare_datasets.py}:
+
+\begin{itemize}
+\item \textbf{A}: as classes originais são \emph{Fire}, \emph{default} e
+\emph{smoke}. A classe \emph{default} é uma caixa que cobre o quadro inteiro em
+imagens sem fogo nem fumaça; ela foi descartada e essas imagens passaram a ser
+exemplos negativos.
+\item \textbf{B}: a ordem original das classes é invertida (\cod{0 = smoke},
+\cod{1 = fire}) e foi remapeada. O dataset oficial só tem treino e teste; a
+validação foi separada do treino (10\%, semente fixa) e o teste oficial foi
+mantido intacto.
+\item \textbf{C}: durante a inspeção visual foi constatado que parte das imagens
+são os mesmos quadros de câmera presentes no dataset A. Para que os cenários
+A\para{}C e C\para{}A não avaliassem imagens vistas no treino, foram removidas
+287 imagens do C cuja assinatura perceptual (dHash de 64 bits) difere em até
+4 bits de alguma imagem do A.
+\end{itemize}
+
+A Tabela~\ref{tab:datasets} mostra a composição final.
+
+\begin{table}[H]
+\centering
+\caption{Composição dos datasets após a preparação (imagens por divisão e
+caixas por classe).}
+\label{tab:datasets}
+\begin{tabular}{llrrrr}
+\toprule
+Dataset & Divisão & Imagens & Caixas \emph{fire} & Caixas \emph{smoke} & Imagens sem objeto \\
+\midrule
+A -- fire-wrpgm        & treino    &    877 &    331 &    481 &   160 \\
+                       & validação &     47 &     18 &     30 &     0 \\
+                       & teste     &     55 &     35 &     22 &     0 \\
+\midrule
+B -- D-Fire            & treino    & 15\,499 & 10\,684 & 8\,589 & 7\,043 \\
+                       & validação &  1\,722 &  1\,130 &    961 &    790 \\
+                       & teste     &  4\,306 &  2\,878 & 2\,315 & 2\,005 \\
+\midrule
+C -- Indoor Fire Smoke & treino    &  3\,294 &  2\,384 & 2\,203 &     0 \\
+                       & validação &     716 &    524 &    472 &     0 \\
+                       & teste     &     703 &    509 &    468 &     0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ---------------------------------------------------------------- 3
+\section{Metodologia}
+
+\subsection{Modelo e treinamento}
+
+Foi usado o YOLOv8s \cite{yolov8} (11{,}1 milhões de parâmetros, 28{,}6 GFLOPs),
+partindo dos pesos pré-treinados no COCO. Os três treinamentos usaram exatamente
+os mesmos hiperparâmetros (Tabela~\ref{tab:hiper}), de modo que a única variável
+entre os modelos é o dataset de treino.
+
+\begin{table}[H]
+\centering
+\caption{Configuração de treinamento, idêntica para os três modelos.}
+\label{tab:hiper}
+\begin{tabular}{ll}
+\toprule
+Parâmetro & Valor \\
+\midrule
+Arquitetura & YOLOv8s, pesos iniciais do COCO \\
+Épocas máximas & 50 \\
+Parada antecipada & 10 épocas sem melhora \\
+Resolução de entrada & 640 $\times$ 640 \\
+Tamanho do lote & 16 \\
+Otimizador e aumentos de dados & padrão do Ultralytics (mosaico, espelhamento, HSV) \\
+Precisão mista (AMP) & ativada \\
+Semente & 0 \\
+\midrule
+Biblioteca & Ultralytics 8.3.170, PyTorch 2.14.1 (CUDA 12.6) \\
+Hardware & NVIDIA RTX 3060 Ti 8 GB, Ryzen 5 5500, 16 GB RAM \\
+Sistema & Windows 11, Python 3.13 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{print_ambiente.png}
+\caption{Início do treinamento no D-Fire: versão das bibliotecas, GPU utilizada,
+tamanho do modelo e transferência dos pesos pré-treinados.}
+\label{fig:ambiente}
+\end{figure}
+
+\subsection{Protocolo de avaliação}
+
+Cada modelo foi avaliado no conjunto de \emph{teste} de cada dataset pelo script
+\cod{experiments/evaluate_cross.py}, o que resulta em nove cenários
+(X\para{}Y: treinado em X, testado em Y). As métricas registradas são Precision,
+Recall, mAP@50, mAP@50-95, AP por classe e tempo de inferência por imagem (lote
+de uma imagem, na GPU). As matrizes de confusão usam os limiares padrão do
+Ultralytics (confiança 0{,}25 e IoU 0{,}45).
+
+% ---------------------------------------------------------------- 4
+\section{Treinamento}
+
+A Tabela~\ref{tab:treino} resume os três treinamentos. Os modelos A e B foram
+interrompidos pela parada antecipada; o C usou as 50 épocas.
+
+\begin{table}[H]
+\centering
+\caption{Resumo dos treinamentos. As métricas são as do melhor ponto de
+verificação (\cod{best.pt}) no conjunto de validação do próprio dataset.}
+\label{tab:treino}
+\begin{tabular}{lrrrrrrr}
+\toprule
+Modelo & Épocas & Melhor época & Duração & Precision & Recall & mAP@50 & mAP@50-95 \\
+\midrule
+A -- fire-wrpgm        & 37 & 27 & 8 min      & 0{,}908 & 0{,}688 & 0{,}805 & 0{,}431 \\
+B -- D-Fire            & 49 & 39 & 2 h 45 min & 0{,}789 & 0{,}718 & 0{,}791 & 0{,}479 \\
+C -- Indoor Fire Smoke & 50 & 49 & 40 min     & 0{,}864 & 0{,}818 & 0{,}876 & 0{,}566 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+As Figuras~\ref{fig:print_a} a \ref{fig:print_c} reproduzem o final de cada
+treinamento, extraído dos arquivos de log, e as Figuras~\ref{fig:curvas_a} a
+\ref{fig:curvas_c} mostram as curvas de perda e de métricas por época.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{print_treino_A.png}
+\caption{Final do treinamento do modelo A (fire-wrpgm): parada antecipada na
+época 37 e validação do melhor modelo.}
+\label{fig:print_a}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{print_treino_B.png}
+\caption{Final do treinamento do modelo B (D-Fire): parada antecipada na época
+49, após 2{,}75 horas.}
+\label{fig:print_b}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{print_treino_C.png}
+\caption{Final do treinamento do modelo C (Indoor Fire Smoke): 50 épocas em
+0{,}67 hora.}
+\label{fig:print_c}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{curvas_A.png}
+\caption{Curvas de treinamento do modelo A. As métricas de validação oscilam
+bastante porque a validação tem apenas 47 imagens.}
+\label{fig:curvas_a}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{curvas_B.png}
+\caption{Curvas de treinamento do modelo B. As métricas estabilizam por volta
+da época 40.}
+\label{fig:curvas_b}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{curvas_C.png}
+\caption{Curvas de treinamento do modelo C.}
+\label{fig:curvas_c}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.49\textwidth}
+\includegraphics[width=\textwidth]{val_real_B.jpg}
+\caption{Anotações reais}
+\end{subfigure}\hfill
+\begin{subfigure}{0.49\textwidth}
+\includegraphics[width=\textwidth]{val_pred_B.jpg}
+\caption{Predições do modelo}
+\end{subfigure}
+\caption{Lote de validação do D-Fire: anotações reais e predições do modelo B.}
+\label{fig:val_b}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.49\textwidth}
+\includegraphics[width=\textwidth]{val_pred_A.jpg}
+\caption{Modelo A no fire-wrpgm}
+\end{subfigure}\hfill
+\begin{subfigure}{0.49\textwidth}
+\includegraphics[width=\textwidth]{val_pred_C.jpg}
+\caption{Modelo C no Indoor Fire Smoke}
+\end{subfigure}
+\caption{Predições dos modelos A e C em lotes de validação dos próprios
+datasets.}
+\label{fig:val_ac}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.32\textwidth}
+\includegraphics[width=\textwidth]{pr_A.png}
+\caption{Modelo A}
+\end{subfigure}\hfill
+\begin{subfigure}{0.32\textwidth}
+\includegraphics[width=\textwidth]{pr_B.png}
+\caption{Modelo B}
+\end{subfigure}\hfill
+\begin{subfigure}{0.32\textwidth}
+\includegraphics[width=\textwidth]{pr_C.png}
+\caption{Modelo C}
+\end{subfigure}
+\caption{Curvas Precision--Recall na validação de cada dataset.}
+\label{fig:pr}
+\end{figure}
+
+% ---------------------------------------------------------------- 5
+\section{Resultados da avaliação cruzada}
+
+\subsection{Os nove cenários}
+
+A Tabela~\ref{tab:cruzada} traz o resultado de todos os cenários no conjunto de
+teste, e a Figura~\ref{fig:print_eval} reproduz a saída do script de avaliação.
+As linhas destacadas são os cenários no próprio domínio.
+
+\begin{table}[H]
+\centering
+\caption{Avaliação cruzada no conjunto de teste (A = fire-wrpgm, B = D-Fire,
+C = Indoor Fire Smoke).}
+\label{tab:cruzada}
+\begin{tabular}{lrrrrr}
+\toprule
+Cenário & Precision & Recall & mAP@50 & mAP@50-95 & Inferência (ms/img) \\
+\midrule
+\rowcolor{indom} A \para{} A & 0{,}817 & 0{,}834 & 0{,}861 & 0{,}475 & 18{,}8 \\
+A \para{} B & 0{,}083 & 0{,}070 & 0{,}029 & 0{,}011 & 12{,}6 \\
+A \para{} C & 0{,}088 & 0{,}077 & 0{,}027 & 0{,}009 & 11{,}7 \\
+\midrule
+B \para{} A & 0{,}351 & 0{,}443 & 0{,}308 & 0{,}145 & 16{,}0 \\
+\rowcolor{indom} B \para{} B & 0{,}767 & 0{,}713 & 0{,}780 & 0{,}452 & 12{,}0 \\
+B \para{} C & 0{,}433 & 0{,}300 & 0{,}298 & 0{,}146 & 14{,}4 \\
+\midrule
+C \para{} A & 0{,}229 & 0{,}319 & 0{,}164 & 0{,}047 & 14{,}2 \\
+C \para{} B & 0{,}305 & 0{,}214 & 0{,}164 & 0{,}066 & 11{,}5 \\
+\rowcolor{indom} C \para{} C & 0{,}876 & 0{,}799 & 0{,}875 & 0{,}555 & 11{,}9 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{print_avaliacao.png}
+\caption{Saída final do script de avaliação cruzada (colunas até o tempo de
+inferência).}
+\label{fig:print_eval}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.49\textwidth}
+\includegraphics[width=\textwidth]{matriz_map50.png}
+\caption{mAP@50}
+\end{subfigure}\hfill
+\begin{subfigure}{0.49\textwidth}
+\includegraphics[width=\textwidth]{matriz_map50_95.png}
+\caption{mAP@50-95}
+\end{subfigure}
+
+\medskip
+\begin{subfigure}{0.49\textwidth}
+\includegraphics[width=\textwidth]{matriz_precision.png}
+\caption{Precision}
+\end{subfigure}\hfill
+\begin{subfigure}{0.49\textwidth}
+\includegraphics[width=\textwidth]{matriz_recall.png}
+\caption{Recall}
+\end{subfigure}
+\caption{Matrizes treino $\times$ teste. A diagonal corresponde ao próprio
+domínio.}
+\label{fig:matrizes}
+\end{figure}
+
+\subsection{Desempenho por classe}
+
+\begin{table}[H]
+\centering
+\caption{AP@50 por classe em cada cenário.}
+\label{tab:classes}
+\begin{tabular}{lrr}
+\toprule
+Cenário & AP@50 \emph{fire} & AP@50 \emph{smoke} \\
+\midrule
+\rowcolor{indom} A \para{} A & 0{,}764 & 0{,}959 \\
+A \para{} B & 0{,}003 & 0{,}055 \\
+A \para{} C & 0{,}015 & 0{,}039 \\
+\midrule
+B \para{} A & 0{,}114 & 0{,}501 \\
+\rowcolor{indom} B \para{} B & 0{,}718 & 0{,}841 \\
+B \para{} C & 0{,}522 & 0{,}074 \\
+\midrule
+C \para{} A & 0{,}114 & 0{,}214 \\
+C \para{} B & 0{,}248 & 0{,}080 \\
+\rowcolor{indom} C \para{} C & 0{,}901 & 0{,}848 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Matrizes de confusão}
+
+\begin{figure}[H]
+\centering
+\setlength{\tabcolsep}{1pt}
+\begin{tabular}{ccc}
+\includegraphics[width=0.33\textwidth]{confusao_A_A.png} &
+\includegraphics[width=0.33\textwidth]{confusao_A_B.png} &
+\includegraphics[width=0.33\textwidth]{confusao_A_C.png} \\
+\small A \para{} A & \small A \para{} B & \small A \para{} C \\[4pt]
+\includegraphics[width=0.33\textwidth]{confusao_B_A.png} &
+\includegraphics[width=0.33\textwidth]{confusao_B_B.png} &
+\includegraphics[width=0.33\textwidth]{confusao_B_C.png} \\
+\small B \para{} A & \small B \para{} B & \small B \para{} C \\[4pt]
+\includegraphics[width=0.33\textwidth]{confusao_C_A.png} &
+\includegraphics[width=0.33\textwidth]{confusao_C_B.png} &
+\includegraphics[width=0.33\textwidth]{confusao_C_C.png} \\
+\small C \para{} A & \small C \para{} B & \small C \para{} C \\
+\end{tabular}
+\caption{Matrizes de confusão dos nove cenários (linhas: classe prevista;
+colunas: classe real).}
+\label{fig:confusao}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Resumo das matrizes de confusão: objetos reais detectados com a classe
+certa, objetos não detectados e detecções em regiões sem objeto.}
+\label{tab:confusao}
+\begin{tabular}{lrrrrrr}
+\toprule
+ & \multicolumn{2}{c}{\emph{fire}} & \multicolumn{2}{c}{\emph{smoke}} & \multicolumn{2}{c}{Falsos alarmes} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Cenário & Acertos & Perdidos & Acertos & Perdidos & \emph{fire} & \emph{smoke} \\
+\midrule
+\rowcolor{indom} A \para{} A & 25 & 10 & 21 & 1 & 6 & 4 \\
+A \para{} B & 16 & 2\,853 & 213 & 1\,980 & 285 & 617 \\
+A \para{} C & 3 & 503 & 31 & 437 & 84 & 69 \\
+\midrule
+B \para{} A & 5 & 25 & 17 & 5 & 15 & 14 \\
+\rowcolor{indom} B \para{} B & 2\,073 & 788 & 1\,921 & 380 & 1\,007 & 522 \\
+B \para{} C & 246 & 263 & 52 & 416 & 107 & 140 \\
+\midrule
+C \para{} A & 16 & 19 & 10 & 12 & 21 & 18 \\
+C \para{} B & 989 & 1\,882 & 320 & 1\,951 & 1\,671 & 964 \\
+\rowcolor{indom} C \para{} C & 466 & 43 & 398 & 69 & 117 & 122 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ---------------------------------------------------------------- 6
+\section{Discussão}
+
+\paragraph{Próprio domínio.} Os três modelos têm bom desempenho quando testados
+no dataset em que foram treinados: mAP@50 de 0{,}861 (A), 0{,}780 (B) e
+0{,}875 (C). O D-Fire tem o menor valor, mas é também o teste mais difícil: é o
+maior, o mais variado e o único com muitas imagens sem objeto.
+
+\paragraph{Generalização.} Fora do domínio o desempenho cai fortemente em todos
+os casos. O melhor cenário cruzado (B\para{}A) atinge mAP@50 de 0{,}308, menos
+da metade do pior cenário no próprio domínio. A média de cada modelo nos dois
+datasets em que não foi treinado é:
+
+\begin{itemize}
+\item modelo B (D-Fire): 0{,}303;
+\item modelo C (Indoor Fire Smoke): 0{,}164;
+\item modelo A (fire-wrpgm): 0{,}028.
+\end{itemize}
+
+A ordem acompanha o tamanho e a variedade do conjunto de treino. Com 877
+imagens, quase todas de poucas cenas, o modelo A decora o seu domínio e
+praticamente não detecta nada fora dele: a Tabela~\ref{tab:confusao} mostra que
+ele deixa de detectar 2\,853 das 2\,875 chamas avaliadas no D-Fire.
+
+\paragraph{Fogo e fumaça se comportam de modo diferente.} No cenário B\para{}C,
+o fogo alcança AP@50 de 0{,}522, mas a fumaça fica em 0{,}074. A aparência da
+chama (cor e brilho) muda pouco entre domínios; já a fumaça ao ar livre do
+D-Fire (colunas distantes, contra o céu) é muito diferente da fumaça difusa em
+ambientes internos. O inverso aparece em B\para{}A, onde a fumaça (0{,}501) vai
+melhor que o fogo (0{,}114).
+
+\paragraph{Tipo de erro.} As matrizes de confusão mostram que quase não há troca
+entre as classes \emph{fire} e \emph{smoke}. O erro dominante fora do domínio é
+o objeto não detectado (confundido com fundo), seguido de falsos alarmes. Para
+um sistema de alerta isso significa que o risco principal de usar um modelo em
+um ambiente diferente do de treino é \emph{deixar de avisar}.
+
+\paragraph{Tempo de inferência.} O tempo ficou entre 11{,}5 e 18{,}8 ms por
+imagem na GPU, ou seja, mais de 50 quadros por segundo, suficiente para tempo
+real. A arquitetura é a mesma nos nove cenários; as diferenças provavelmente se devem ao
+tamanho das imagens de cada dataset e ao aquecimento da GPU no primeiro cenário
+executado.
+
+\subsection{Limitações}
+
+\begin{itemize}
+\item \textbf{Resultados no próprio domínio são otimistas.} Os três datasets
+contêm quadros extraídos dos mesmos vídeos nas divisões de treino e de teste.
+Uma verificação por dHash indicou que cerca de metade das imagens de teste do
+D-Fire (48\%) e cerca de dois terços das dos outros dois (64\% no A e 67\% no C) têm uma imagem quase idêntica no
+treino. A queda real ao trocar de ambiente tende a ser a dos cenários cruzados.
+\item \textbf{O teste do dataset A tem só 55 imagens}, portanto os valores das
+colunas ``\para{}A'' têm grande incerteza.
+\item \textbf{Dataset C substituído.} Os resultados envolvendo C não são
+comparáveis aos de trabalhos que usam o IFS-DETR original.
+\item \textbf{Sobreposição residual entre A e C.} Foram removidas as imagens
+quase idênticas, mas podem restar quadros diferentes dos mesmos vídeos.
+\item \textbf{Uma única execução por modelo} (semente 0); não foi medida a
+variação entre execuções.
+\end{itemize}
+
+% ---------------------------------------------------------------- 7
+\section{Aplicativo de monitoramento}
+
+\subsection{Arquitetura}
+
+O aplicativo (pasta \cod{Codigo/src/app}) segue o fluxo da proposta:
+
+\begin{enumerate}
+\item \textbf{Fonte de vídeo} (\cod{video_source.py}): câmera USB (índice), câmera
+IP (RTSP/HTTP) ou arquivo, com reconexão automática.
+\item \textbf{Detector} (\cod{detector.py}): YOLOv8 com limiar de confiança e
+descarte de caixas com área menor que o mínimo configurado.
+\item \textbf{Persistência} (\cod{detector.py}): uma detecção só é confirmada
+depois de aparecer em um número mínimo de quadros consecutivos, o que elimina
+detecções isoladas.
+\item \textbf{Alertas} (\cod{alerts.py}): salva a foto anotada e um arquivo JSON
+do evento, respeita um intervalo mínimo entre alertas e envia a foto por
+Telegram quando as credenciais estão configuradas.
+\end{enumerate}
+
+Toda a configuração é feita por variáveis de ambiente (arquivo \cod{.env}). Nos
+testes foram usados confiança mínima 0{,}4, área mínima de 2\,000 pixels,
+persistência de 3 quadros e intervalo de 30 segundos entre alertas.
+
+\subsection{Modelo adotado}
+
+O modelo instalado no aplicativo é o treinado no D-Fire
+(\cod{models/fire_smoke_dfire.pt}), por ter sido o que melhor generalizou no
+experimento. Como a câmera real será sempre um domínio novo, a generalização
+pesa mais na escolha do que o resultado no próprio dataset.
+
+\subsection{Testes}
+
+O aplicativo foi executado sobre o vídeo de amostra
+\cod{data/samples/fire1.mp4}, diretamente e dentro do contêiner Docker. O fogo
+foi detectado com confiança de até 0{,}88 e os eventos foram gravados a cada 30
+segundos, conforme o intervalo configurado (Figuras~\ref{fig:evento} a
+\ref{fig:docker_img}).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{evento_app.jpg}
+\caption{Foto de um evento gravado pelo aplicativo. A caixa interna
+(\texttt{fire:0.84}) é a detecção do modelo; a caixa externa ``Fire 0.54'' já
+vem desenhada no próprio vídeo de amostra.}
+\label{fig:evento}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{print_docker_app.png}
+\caption{Log do aplicativo rodando no contêiner: carga do modelo, detecções
+confirmadas e eventos gravados com 30 segundos de intervalo. Ao fim do arquivo
+de vídeo o aplicativo tenta reconectar, como faria com uma câmera.}
+\label{fig:docker_app}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.75\textwidth]{print_docker_imagem.png}
+\caption{Imagem Docker construída e arquivos de evento gerados.}
+\label{fig:docker_img}
+\end{figure}
+
+A imagem Docker usa \cod{python:3.10-slim} e PyTorch apenas para CPU, e tem
+2{,}01 GB. Para executar:
+
+\begin{verbatim}
+cd vcrm-final-main/Codigo
+docker compose up --build
+\end{verbatim}
+
+\paragraph{O que não foi testado.} Os testes foram feitos sem as credenciais do
+Telegram, para não disparar mensagens; nesse caso o aplicativo registra o evento
+localmente e emite o aviso visível na Figura~\ref{fig:docker_app}. O envio real
+pelo Telegram e a captura ao vivo por câmera USB ou IP não foram verificados
+neste relatório.
+
+% ---------------------------------------------------------------- 8
+\section{Conclusões}
+
+\begin{enumerate}
+\item O YOLOv8s detecta fogo e fumaça com boa qualidade quando o teste vem do
+mesmo domínio do treino (mAP@50 de 0{,}78 a 0{,}88) e roda em tempo real
+(12 a 19 ms por imagem na GPU).
+\item A generalização entre datasets é fraca: o melhor cenário cruzado chega a
+mAP@50 de 0{,}31. Um bom resultado no próprio dataset não garante bom
+funcionamento em outro ambiente.
+\item A quantidade e a variedade dos dados de treino são o fator que mais
+influencia a generalização: o D-Fire (15\,499 imagens de treino) generalizou
+cerca de dez vezes melhor que o fire-wrpgm (877 imagens).
+\item A fumaça é a classe mais sensível à troca de domínio, sobretudo entre
+ambientes externos e internos.
+\item Fora do domínio o erro predominante é a detecção perdida, o tipo de erro
+mais grave para um sistema de alerta.
+\item O aplicativo cumpre o fluxo proposto, da câmera ao alerta, e roda em
+Docker com o modelo treinado no D-Fire.
+\end{enumerate}
+
+\paragraph{Trabalhos futuros.} Treinar com a união dos três datasets e validar
+em um quarto conjunto; refazer as divisões de treino e teste por vídeo, para
+eliminar quadros quase idênticos; coletar e anotar imagens da própria câmera de
+instalação para ajuste fino; e medir o desempenho do aplicativo em vídeos sem
+fogo, para estimar a taxa de falsos alarmes.
+
+% ---------------------------------------------------------------- refs
+\begin{thebibliography}{9}
+
+\bibitem{yolov8} JOCHER, G.; CHAURASIA, A.; QIU, J. \emph{Ultralytics YOLOv8}.
+2023. Disponível em: \url{https://github.com/ultralytics/ultralytics}.
+
+\bibitem{dfire} VENÂNCIO, P. V. A. B.; LISBOA, A. C.; BARBOSA, A. V. An automatic
+fire detection system based on deep convolutional neural networks for
+low-power, resource-constrained devices. \emph{Neural Computing and
+Applications}, 2022. Dataset disponível em:
+\url{https://github.com/gaia-solutions-on-demand/DFireDataset}.
+
+\bibitem{abonia} ABONIA1. \emph{YOLOv8 Fire and Smoke Detection}. Repositório com
+o dataset fire-wrpgm (Roboflow Universe, versão 8, CC BY 4.0). Disponível em:
+\url{https://github.com/Abonia1/YOLOv8-Fire-and-Smoke-Detection}.
+
+\bibitem{indoor} PUTRA, A. K. \emph{Indoor Fire Smoke Dataset}. Zenodo, 2025.
+DOI: \url{https://doi.org/10.5281/zenodo.15826133}.
+
+\bibitem{ifsdetr} SONNENB1UME. \emph{IFS-DETR}. Disponível em:
+\url{https://github.com/Sonnenb1ume/IFS-DETR}.
+
+\end{thebibliography}
+
+\end{document}

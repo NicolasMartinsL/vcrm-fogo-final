@@ -1,0 +1,27 @@
+# Esta pasta tem também arquivos de outros trabalhos: ignora tudo na raiz
+# e libera somente o que é do projeto de fogo e fumaça.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/ProjetoVisaoComputacionalFumaca (1).pdf
+!/Visão computacional.pdf (1).pdf
+!/demo/
+!/relatorio/
+!/resultados/
+!/runs/
+!/vcrm-final-main/
+
+# Segredos e dados locais
+.env
+.env.*
+!.env.example
+vcrm-final-main/Codigo/events/
+vcrm-final-main/Codigo/logs/
+
+# Gerados ou reprodutíveis
+__pycache__/
+*.pyc
+runs/train/*/weights/
+demo/previa_*.mp4
+relatorio/relatorio_overleaf.zip

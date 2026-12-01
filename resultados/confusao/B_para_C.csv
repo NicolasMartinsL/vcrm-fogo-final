@@ -1,0 +1,4 @@
+,real_fire,real_smoke,real_background
+pred_fire,246,0,107
+pred_smoke,0,52,140
+pred_background,263,416,0

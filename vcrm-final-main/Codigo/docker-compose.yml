@@ -1,0 +1,26 @@
+version: "3.9"
+
+services:
+  fire-monitor:
+    build: 
+      context: .
+      dockerfile: Dockerfile
+    container_name: fire-monitor
+    restart: unless-stopped
+    env_file:
+      - .env
+    # Para câmeras USB no Linux, descomente a linha abaixo e ajuste o dispositivo
+    # devices:
+    #   - "/dev/video0:/dev/video0"
+    # Para Windows/Mac ou câmeras IP, não é necessário mapear dispositivos
+    volumes:
+      - ./events:/app/events
+      - ./logs:/app/logs
+      - ./models:/app/models:ro
+      - ./data:/app/data:ro
+    network_mode: host  # Necessário para acessar câmeras IP na mesma rede
+    # Se network_mode: host não funcionar, use:
+    # ports:
+    #   - "8080:8080"  # Ajuste conforme necessário
+
+

@@ -1,0 +1,5 @@
+*.cmd text eol=crlf
+*.pt binary
+*.mp4 binary
+*.webm binary
+*.pdf binary
